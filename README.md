@@ -67,8 +67,10 @@ Bacterial genome assemblies in a directory with `-i`, or paths of input files pr
 SNP alignments (with some constant positions; not a pseudo-alignment of genomes), midpoint rooted NJ trees with `--nj`, and a recombination gff file for [Phandango](https://github.com/jameshadfield/phandango) with `-p`/`--plot`.
 For the latter, the name of the input isolate whose genome the recombinant SNPs will be mapped onto should be indicated.
 
-Unlike ClonalFrameML and Gubbins, noref operates in reference-free mode and makes no attempt at determining when and where a recombination occurred. So the Phandango plot suffers from 2 caveats: (i) not all masked SNPs will be represented using the chosen genome and (ii) the polarisation of recombination events is approximate (done here by parsimony on the midpoint-rooted NJ tree).
-
+Unlike ClonalFrameML and Gubbins, noref operates in reference-free mode and does not infer recombination events. The Phandango plot therefore has the following limitations:
+- not all masked SNPs can be mapped onto the chosen genome, so some are missing from the plot.
+- which isolates carry the recombinant base at a masked SNP is inferred by parsimony on the midpoint-rooted NJ tree, so it is approximate.
+- blocks are reported per isolate, not per event (a recombination shared by several isolates appears once in each of them), so the line graph at the bottom of Phandango is not a recombination rate and is not comparable to a Gubbins graph
 
 ---
 This codebase is provided under the MIT License. The code was drafted using AI assistance.
