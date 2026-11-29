@@ -49,7 +49,10 @@
 //!   origin replaced by `N` and the columns failing `-f` afterwards removed (see
 //!   [Recombination](#recombination));
 //! - `noref_raw_missing.tsv` and `noref_filtered_missing.tsv` — the percentage of
-//!   missing (`-`) or ambiguous (`N`) sites per sample in each alignment; and
+//!   missing (`-`) or ambiguous (`N`) sites per sample in each alignment (at the end
+//!   of the run, a warning lists the isolates with at least 40% of missing data in the
+//!   raw alignment, which may be low-quality assemblies or closely related species; it
+//!   is not printed when there is none); and
 //! - `noref.log` — what is printed during the run (without the progress bars), after
 //!   the command line and followed by the run time or by the error that stopped it.
 //!
@@ -344,12 +347,21 @@ fn run(args: &Args, paths: &OutputPaths, log: &RunLog) -> anyhow::Result<()> {
     let min_needed = min_isolates(args.min_freq, inputs.len());
 
     let mut alignment = build_alignment(args, &inputs, min_needed, log)?;
-    write_raw_outputs(args, paths, &alignment, log)?;
-    if args.skip_recombination {
-        return Ok(());
+    let high_missing = write_raw_outputs(args, paths, &alignment, log)?;
+    if !args.skip_recombination {
+        let plot = mask_recombination(args, &mut alignment, min_needed, plot_reference, log)?;
+        write_filtered_outputs(args, paths, &alignment, plot, log)?;
     }
-    let plot = mask_recombination(args, &mut alignment, min_needed, plot_reference, log)?;
-    write_filtered_outputs(args, paths, &alignment, plot, log)
+    warn_high_missing(&high_missing, log);
+    Ok(())
+}
+
+/// Print, as the last message of the run, the isolates with a lot of missing data in
+/// the raw alignment. Nothing is printed when there is none.
+fn warn_high_missing(high_missing: &[(String, f64)], log: &RunLog) {
+    if let Some(warning) = output::high_missing_warning(high_missing) {
+        say!(log, "{warning}");
+    }
 }
 
 /// Isolates of the table (`-I`) and of the directory (`-i`), in that order. Names must
@@ -417,16 +429,18 @@ fn build_alignment(
 
 /// Write the raw alignment, its missing-data report and, with `--nj`, its tree. This is
 /// done before recombination masking changes the rows, so that no copy of the
-/// alignment is kept.
+/// alignment is kept. Returns the isolates with a lot of missing data in this
+/// alignment, with their percentage (see [`warn_high_missing`]).
 fn write_raw_outputs(
     args: &Args,
     paths: &OutputPaths,
     alignment: &AlignmentResult,
     log: &RunLog,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<(String, f64)>> {
     let names = &alignment.isolate_names;
     let raw = output::write_alignment(&paths.raw_alignment, names, &alignment.concat)?;
-    output::write_missing(&paths.raw_missing, names, &alignment.concat)?;
+    let missing = output::write_missing(&paths.raw_missing, names, &alignment.concat)?;
+    let high_missing = output::high_missing_isolates(names, &missing);
     say!(
         log,
         " . raw alignment: {} SNPs and {} constant positions",
@@ -438,7 +452,7 @@ fn write_raw_outputs(
         let tree = phylo::nj_tree_newick(names, &alignment.concat, args.threads)?;
         output::write_nj_tree(&paths.raw_tree, &tree)?;
     }
-    Ok(())
+    Ok(high_missing)
 }
 
 /// Cluster the SNPs, mask those concentrated along each genome, and remove the columns
