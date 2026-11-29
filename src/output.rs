@@ -98,21 +98,60 @@ pub fn write_alignment(
     })
 }
 
-/// Write the percentage of missing cells of each isolate in an alignment.
-pub fn write_missing(path: &Path, names: &[String], rows: &[Vec<u8>]) -> Result<()> {
+/// Isolates with at least this percentage of missing data in the raw alignment are
+/// reported in a warning at the end of the run.
+pub const MISSING_WARNING_PCT: f64 = 40.0;
+
+/// Write the percentage of missing cells of each isolate in an alignment, and return
+/// these percentages (one per isolate, in the order of `names`).
+pub fn write_missing(path: &Path, names: &[String], rows: &[Vec<u8>]) -> Result<Vec<f64>> {
     // Per-isolate missingness helps users identify problematic samples.
     let mut tw = BufWriter::new(File::create(path)?);
     writeln!(tw, "isolate\tpct_missing")?;
+    let mut percentages = Vec::with_capacity(names.len());
     for (isolate, name) in names.iter().enumerate() {
         let len = rows[isolate].len().max(1);
         let m = rows[isolate]
             .iter()
             .filter(|&&b| b == b'-' || b == b'N')
             .count();
-        writeln!(tw, "{}\t{:.1}", name, 100.0 * m as f64 / len as f64)?;
+        let pct = 100.0 * m as f64 / len as f64;
+        writeln!(tw, "{}\t{:.1}", name, pct)?;
+        percentages.push(pct);
     }
     tw.flush()?;
-    Ok(())
+    Ok(percentages)
+}
+
+/// Isolates with at least [`MISSING_WARNING_PCT`] percent of missing data,
+/// with that percentage, from the most to the least incomplete (ties keep the input
+/// order).
+pub fn high_missing_isolates(names: &[String], percentages: &[f64]) -> Vec<(String, f64)> {
+    let mut flagged: Vec<(String, f64)> = names
+        .iter()
+        .zip(percentages)
+        .filter(|(_, &pct)| pct >= MISSING_WARNING_PCT)
+        .map(|(name, &pct)| (name.clone(), pct))
+        .collect();
+    flagged.sort_by(|a, b| b.1.total_cmp(&a.1));
+    flagged
+}
+
+/// Warning about the isolates returned by [`high_missing_isolates`], one isolate per
+/// line, or `None` when there is none.
+pub fn high_missing_warning(flagged: &[(String, f64)]) -> Option<String> {
+    if flagged.is_empty() {
+        return None;
+    }
+    let mut text = format!(
+        "\n!!! WARNING: the following isolates have at least {MISSING_WARNING_PCT:.0}% of missing data in the raw alignment:"
+    );
+    for (name, pct) in flagged {
+        text.push_str(&format!("\n  {pct:5.1}%  {name}"));
+    }
+    // Trailing newline: leaves an empty line after the list.
+    text.push('\n');
+    Some(text)
 }
 
 /// Write a tree in Newick format (see [`crate::phylo`]).
@@ -121,4 +160,52 @@ pub fn write_nj_tree(path: &Path, tree: &str) -> Result<()> {
     writeln!(tw, "{}", tree)?;
     tw.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn missing_percentages_count_gaps_and_ns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.tsv");
+        let rows = vec![b"ACGT".to_vec(), b"A-N-".to_vec(), b"ACG-".to_vec()];
+        let pct = write_missing(&path, &names(&["a", "b", "c"]), &rows).unwrap();
+        assert_eq!(pct, [0.0, 75.0, 25.0]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "isolate\tpct_missing\na\t0.0\nb\t75.0\nc\t25.0\n");
+    }
+
+    #[test]
+    fn threshold_is_inclusive_and_flagged_isolates_are_sorted() {
+        let n = names(&["a", "b", "c", "d", "e"]);
+        let flagged = high_missing_isolates(&n, &[10.0, 40.0, 55.5, 39.9, 55.5]);
+        let flagged: Vec<(&str, f64)> = flagged.iter().map(|(n, p)| (n.as_str(), *p)).collect();
+        assert_eq!(flagged, [("c", 55.5), ("e", 55.5), ("b", 40.0)]);
+        assert!(high_missing_isolates(&n, &[0.0, 39.9, 1.0, 2.0, 3.0]).is_empty());
+    }
+
+    #[test]
+    fn no_warning_without_flagged_isolates() {
+        assert_eq!(high_missing_warning(&[]), None);
+    }
+
+    #[test]
+    fn warning_lists_one_isolate_per_line() {
+        let flagged = vec![("iso 1".to_string(), 72.34), ("iso2".to_string(), 41.0)];
+        let text = high_missing_warning(&flagged).unwrap();
+        assert!(text.contains("WARNING"), "{text}");
+        assert!(
+            text.contains("at least 40% of missing data in the raw alignment:"),
+            "{text}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"   72.3%  iso 1"), "{text}");
+        assert!(lines.contains(&"   41.0%  iso2"), "{text}");
+    }
 }
