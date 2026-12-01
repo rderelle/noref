@@ -1,8 +1,12 @@
 ##gff-version 3
 ##sequence-region SEQUENCE 1 20000
-# noref 0.1.0: non-ancestral bases of the alignment columns removed after recombination masking, on the genome of G7 (contigs end to end), merged into blocks when less than 5000 bp apart
-SEQUENCE	GUBBINS	CDS	628	628	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="1";program="noref";
-SEQUENCE	GUBBINS	CDS	10817	10934	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="2";program="noref";
+# noref 0.3.0: non-ancestral bases of the alignment columns removed after recombination masking, on the genome of G7 (contigs end to end), merged into blocks when less than 5000 bp apart
+SEQUENCE	GUBBINS	CDS	628	7146	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="27";program="noref";
+SEQUENCE	GUBBINS	CDS	7370	7647	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="6";program="noref";
+SEQUENCE	GUBBINS	CDS	7897	9933	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="11";program="noref";
+SEQUENCE	GUBBINS	CDS	10423	14110	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="23";program="noref";
+SEQUENCE	GUBBINS	CDS	14702	14915	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="4";program="noref";
+SEQUENCE	GUBBINS	CDS	15702	17019	0.000	.	0	node="G1";neg_log_likelihood="0";taxa="G1";snp_count="11";program="noref";
 SEQUENCE	GUBBINS	CDS	628	1504	0.000	.	0	node="G2";neg_log_likelihood="0";taxa="G2";snp_count="2";program="noref";
 SEQUENCE	GUBBINS	CDS	9822	9986	0.000	.	0	node="G2";neg_log_likelihood="0";taxa="G2";snp_count="3";program="noref";
 SEQUENCE	GUBBINS	CDS	10290	14448	0.000	.	0	node="G2";neg_log_likelihood="0";taxa="G2";snp_count="25";program="noref";
