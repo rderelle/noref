@@ -11,27 +11,34 @@
 //! and its complement describe the same split of the isolates, so profiles are stored
 //! in a canonical orientation.
 //! Two SNPs *agree* when their profiles are identical (or complementary) on the
-//! isolates where both have data; missing isolates are wildcards.
+//! isolates where both have data; missing isolates are wildcards. The agreement is
+//! *informative* when both alleles occur among these shared isolates: two SNPs that
+//! are both constant there could follow any split.
 //!
-//! Clustering is one greedy pass, with no parameter:
+//! Clustering has no parameter:
 //! 1. identical SNPs (same isolates with data, same profile) are collapsed into
 //!    patterns, each weighted by its number of SNPs;
-//! 2. patterns without missing data come first, then patterns with missing data;
-//!    within each group, patterns are taken from the most to the least informative
-//!    (frequency of the minor allele among the isolates with data: 50% first, an
-//!    allele carried by a single isolate last), then by fewer missing isolates;
-//! 3. a pattern that agrees with no existing cluster representative becomes the
-//!    representative of a new cluster. A pattern that agrees with `n` representatives
-//!    is split between them: each of its SNPs counts `1/n` in each of these clusters.
-//!    Without missing data, every distinct profile is therefore its own cluster.
-//!    Representatives never change, so the order only decides which profiles become
-//!    representatives. No SNP is discarded.
+//! 2. representatives: each pattern without missing data represents a cluster of its
+//!    own (two distinct complete patterns are two different splits, which never
+//!    agree). Patterns with missing data are then taken from the fewest to the most
+//!    missing isolates, then from the most to the least informative (frequency of the
+//!    minor allele among the isolates with data: 50% first, an allele carried by a
+//!    single isolate last); a pattern with no informative agreement with the
+//!    representatives before it represents a new cluster;
+//! 3. assignment: every other pattern is compared with all the representatives,
+//!    including those found after it, and joins those it agrees with informatively on
+//!    the largest number of isolates. A pattern that ties between `n` of them is split
+//!    between them: each of its SNPs counts `1/n` in each of these clusters.
+//!    Without missing data, every distinct profile is therefore its own cluster. The
+//!    order only decides which patterns become representatives, not where the others
+//!    go. No SNP is discarded.
 //!
 //! Finding the agreeing representatives is exact: every representative is compared
 //! with the pattern. Representatives are stored isolate by isolate, 64 per word (see
 //! [`Representatives`]), so that a pattern is compared with 64 representatives at a
 //! time, until all 64 disagree. Patterns are compared with the representatives in
-//! parallel, by batches (see [`cluster_patterns`]).
+//! parallel, by batches (see [`find_representatives`]) or all at once (see
+//! [`cluster_patterns`]).
 use hashbrown::HashMap;
 use rayon::prelude::*;
 
@@ -44,8 +51,8 @@ const CHUNK: usize = 256;
 /// bounds the memory used by per-SNP bitsets.
 const CHUNKS_PER_BATCH: usize = 64;
 
-/// Patterns compared in parallel with the cluster representatives (see
-/// [`cluster_patterns`]). Affects speed, not results.
+/// Patterns compared in parallel with the representatives found so far (see
+/// [`find_representatives`]). Affects speed, not results.
 const BATCH: usize = 1024;
 
 /// One bit per isolate.
@@ -190,16 +197,21 @@ fn scan_columns(rows: &[Vec<u8>], start: usize, end: usize) -> Vec<ColumnSnp> {
     snps
 }
 
-/// Whether two profiles agree on the isolates where both have data.
-fn agree(present_a: &[u64], a: &[u64], present_b: &[u64], b: &[u64]) -> bool {
+/// Number of isolates with data in both patterns if they agree there (identical or
+/// complementary profiles) and both alleles occur among these isolates; `None`
+/// otherwise.
+fn informative_overlap(a: &Pattern, b: &Pattern) -> Option<u32> {
     let (mut same, mut complement) = (true, true);
-    for i in 0..a.len() {
-        let shared = present_a[i] & present_b[i];
-        let (x, y) = (a[i] & shared, b[i] & shared);
+    let (mut shared_isolates, mut ones) = (0u32, 0u32);
+    for i in 0..a.present.len() {
+        let shared = a.present[i] & b.present[i];
+        let (x, y) = (a.profile[i] & shared, b.profile[i] & shared);
         same &= x == y;
         complement &= x == shared & !y;
+        shared_isolates += shared.count_ones();
+        ones += x.count_ones();
     }
-    same || complement
+    ((same || complement) && ones > 0 && ones < shared_isolates).then_some(shared_isolates)
 }
 
 /// Cluster representatives, stored isolate by isolate in blocks of 64: in block `b`,
@@ -284,9 +296,12 @@ fn checks(pattern: &Pattern, n: usize) -> Vec<(usize, usize)> {
     checks
 }
 
-/// Processing order: patterns without missing data first, then by decreasing
-/// informativeness (minor-allele frequency among the isolates with data), then by
-/// fewer missing isolates, then by first column.
+/// Marks a pattern that does not represent a cluster.
+const NONE: u32 = u32::MAX;
+
+/// Processing order: patterns without missing data first, then by fewer missing
+/// isolates, then by decreasing informativeness (minor-allele frequency among the
+/// isolates with data), then by first column.
 fn processing_order(patterns: &[Pattern]) -> Vec<usize> {
     let count = |b: &[u64]| b.iter().map(|w| w.count_ones() as u64).sum::<u64>();
     // (minor-allele count, isolates with data) of each pattern.
@@ -303,52 +318,94 @@ fn processing_order(patterns: &[Pattern]) -> Vec<usize> {
         let ((ma, na), (mb, nb)) = (freq[a], freq[b]);
         (pa.missing > 0)
             .cmp(&(pb.missing > 0))
+            .then(pa.missing.cmp(&pb.missing))
             // ma / na > mb / nb first, compared exactly.
             .then((mb * na).cmp(&(ma * nb)))
-            .then(pa.missing.cmp(&pb.missing))
             .then(pa.first_column.cmp(&pb.first_column))
     });
     order
 }
 
-/// Greedy clustering of patterns, taken in `order`. Returns the number of clusters and
-/// the clusters of each pattern. Patterns are taken by batches of `batch`: those of a
-/// batch are compared in parallel with the representatives created before it, then in
-/// turn with those created by the earlier patterns of the batch.
-fn cluster_patterns(
+/// Step 2: the representatives, taken in `order` (complete patterns first). Returns
+/// them (bit-sliced), the pattern of each, and the cluster each pattern represents
+/// ([`NONE`] for the others). Patterns with missing data are taken by batches of
+/// `batch`: those of a batch are compared in parallel with the representatives found
+/// before it, then in turn with those found by the earlier patterns of the batch.
+fn find_representatives(
     patterns: &[Pattern],
     n: usize,
     order: &[usize],
     batch: usize,
-) -> (usize, Vec<Vec<u32>>) {
+) -> (Representatives, Vec<usize>, Vec<u32>) {
     let mut representatives = Representatives::new(n);
-    // Pattern of each representative.
     let mut founders: Vec<usize> = Vec::new();
-    let mut clusters_of: Vec<Vec<u32>> = vec![Vec::new(); patterns.len()];
-    for batch in order.chunks(batch) {
+    let mut founder_of = vec![NONE; patterns.len()];
+    let complete = order
+        .iter()
+        .take_while(|&&p| patterns[p].missing == 0)
+        .count();
+    for &p in &order[..complete] {
+        founder_of[p] = founders.len() as u32;
+        founders.push(p);
+        representatives.push(&patterns[p]);
+    }
+    for batch in order[complete..].chunks(batch) {
         let before = founders.len();
-        let found: Vec<Vec<u32>> = batch
+        let covered: Vec<bool> = batch
             .par_iter()
             .map(|&p| {
+                let a = &patterns[p];
                 let mut hits = Vec::new();
-                representatives.agreeing(&checks(&patterns[p], n), &mut hits);
-                hits
+                representatives.agreeing(&checks(a, n), &mut hits);
+                hits.iter()
+                    .any(|&c| informative_overlap(a, &patterns[founders[c as usize]]).is_some())
             })
             .collect();
-        for (&p, mut hits) in batch.iter().zip(found) {
+        for (&p, covered) in batch.iter().zip(covered) {
             let a = &patterns[p];
-            hits.extend((before..founders.len()).filter_map(|c| {
-                let b = &patterns[founders[c]];
-                agree(&a.present, &a.profile, &b.present, &b.profile).then_some(c as u32)
-            }));
-            if hits.is_empty() {
-                hits.push(founders.len() as u32);
+            let covered = covered
+                || (before..founders.len())
+                    .any(|c| informative_overlap(a, &patterns[founders[c]]).is_some());
+            if !covered {
+                founder_of[p] = founders.len() as u32;
                 founders.push(p);
                 representatives.push(a);
             }
-            clusters_of[p] = hits;
         }
     }
+    (representatives, founders, founder_of)
+}
+
+/// Clustering of the patterns (steps 2 and 3). Returns the number of clusters and the
+/// clusters of each pattern, in ascending order. `batch` affects speed, not results.
+fn cluster_patterns(patterns: &[Pattern], n: usize, batch: usize) -> (usize, Vec<Vec<u32>>) {
+    let order = processing_order(patterns);
+    let (representatives, founders, founder_of) = find_representatives(patterns, n, &order, batch);
+    let clusters_of: Vec<Vec<u32>> = (0..patterns.len())
+        .into_par_iter()
+        .map(|p| {
+            if founder_of[p] != NONE {
+                return vec![founder_of[p]];
+            }
+            let a = &patterns[p];
+            let mut hits = Vec::new();
+            representatives.agreeing(&checks(a, n), &mut hits);
+            // A pattern that does not represent a cluster agrees informatively with
+            // one of the representatives found before it.
+            let scored: Vec<(u32, u32)> = hits
+                .into_iter()
+                .filter_map(|c| {
+                    informative_overlap(a, &patterns[founders[c as usize]]).map(|s| (c, s))
+                })
+                .collect();
+            let best = scored.iter().map(|&(_, s)| s).max().unwrap_or(0);
+            scored
+                .into_iter()
+                .filter(|&(_, s)| s == best)
+                .map(|(c, _)| c)
+                .collect()
+        })
+        .collect();
     (founders.len(), clusters_of)
 }
 
@@ -401,9 +458,7 @@ pub(crate) fn cluster_snps(rows: &[Vec<u8>], num_threads: usize) -> anyhow::Resu
     stats.patterns = patterns.len();
     stats.complete_patterns = patterns.iter().filter(|p| p.missing == 0).count();
 
-    let order = processing_order(&patterns);
-    let (clusters, pattern_clusters) =
-        pool.install(|| cluster_patterns(&patterns, n, &order, BATCH));
+    let (clusters, pattern_clusters) = pool.install(|| cluster_patterns(&patterns, n, BATCH));
     stats.clusters = clusters;
     Ok(SnpClusters {
         snps,
@@ -541,27 +596,48 @@ mod tests {
         assert_eq!(sizes(&result), vec![3.0, 3.0]);
     }
 
-    #[test]
-    fn agreement_ignores_missing_isolates_and_orientation() {
-        let all = bits(5, &[0, 1, 2, 3, 4]);
-        let no3 = bits(5, &[0, 1, 2, 4]);
-        // {3,4} vs {4} with isolate 3 missing: agree; {2,3,4} vs {4}: disagree.
-        assert!(agree(&all, &bits(5, &[3, 4]), &no3, &bits(5, &[4])));
-        assert!(!agree(&all, &bits(5, &[2, 3, 4]), &no3, &bits(5, &[4])));
-        // Complementary orientation.
-        assert!(agree(&all, &bits(5, &[3, 4]), &all, &bits(5, &[0, 1, 2])));
+    /// A pattern with data for the isolates in `present` and the profile `profile`.
+    fn pattern(n: usize, present: &[usize], profile: &[usize], column: u32) -> Pattern {
+        Pattern {
+            present: bits(n, present),
+            profile: bits(n, profile),
+            missing: n - present.len(),
+            weight: 1,
+            first_column: column,
+        }
     }
 
     #[test]
-    fn greedy_clustering_splits_ambiguous_snps() {
+    fn agreement_ignores_missing_isolates_and_orientation_and_needs_both_alleles() {
+        let all = [0, 1, 2, 3, 4];
+        let no3 = [0, 1, 2, 4];
+        // {3,4} vs {4} with isolate 3 missing: agree on 4 isolates; {2,3,4} vs {4}: no.
+        let a = pattern(5, &all, &[3, 4], 0);
+        assert_eq!(informative_overlap(&a, &pattern(5, &no3, &[4], 1)), Some(4));
+        let b = pattern(5, &all, &[2, 3, 4], 2);
+        assert_eq!(informative_overlap(&b, &pattern(5, &no3, &[4], 1)), None);
+        // Complementary orientation.
+        assert_eq!(
+            informative_overlap(&a, &pattern(5, &all, &[0, 1, 2], 3)),
+            Some(5)
+        );
+        // Shared isolates 2 and 3 only, where both profiles are constant.
+        let c = pattern(6, &[0, 1, 2, 3], &[2, 3], 4);
+        let d = pattern(6, &[2, 3, 4, 5], &[4, 5], 5);
+        assert_eq!(informative_overlap(&c, &d), None);
+    }
+
+    #[test]
+    fn clustering_splits_only_real_ties() {
         // 6 isolates.
         let rows = alignment(&[
-            "AAAACC", "AAAACC", "GGGGTT", // {4,5}: one complete pattern of 3 SNPs
+            "AAAACC", "AAAACC",
+            "GGGGTT", // {4,5}: one complete pattern of 3 SNPs -> cluster 1
             "AAACCC", // {3,4,5}: most informative complete pattern -> cluster 0
-            "AAA-CC", // isolate 3 missing: agrees with clusters 0 and 1 -> split
+            "AAA-CC", // isolate 3 missing: agrees with clusters 0 and 1 on 5 isolates -> split
             "AAACC-", // isolate 5 missing: {3,4} agrees with cluster 0 only
-            "-CACAA", // isolate 0 missing: agrees with cluster 2 only
-            "-CAC-A", // most informative incomplete pattern: no agreement -> cluster 2
+            "-CACAA", // isolate 0 missing: no agreement -> cluster 2
+            "-CAC-A", // two isolates missing: agrees with cluster 2 only
         ]);
         let result = cluster_snps(&rows, 2).unwrap();
         assert_eq!(
@@ -590,27 +666,36 @@ mod tests {
     }
 
     #[test]
-    fn complete_profiles_come_first_then_informativeness() {
-        // The incomplete pattern is the most informative but comes after the complete
-        // one; among incomplete patterns the 50% split comes before the 1-isolate one.
-        let rows = alignment(&["AAAAAC", "-AACCC", "-AAAAC"]);
-        let snps = scan_columns(&rows, 0, 3);
-        let n = 6;
-        let full = bits(n, &(0..n).collect::<Vec<_>>());
-        let patterns: Vec<Pattern> = snps
-            .into_iter()
-            .map(|snp| {
-                let present = snp.present.unwrap_or_else(|| full.clone());
-                Pattern {
-                    missing: (0..n).filter(|&i| !is_set(&present, i)).count(),
-                    present,
-                    profile: snp.profile,
-                    weight: 1,
-                    first_column: snp.column,
-                }
-            })
-            .collect();
-        assert_eq!(processing_order(&patterns), vec![0, 1, 2]);
+    fn patterns_join_the_clusters_that_observe_most_of_them() {
+        // Cluster 0: {6,7}, complete. Cluster 1: {5,6} among isolates 0-6 (it disagrees
+        // with cluster 0 on isolate 5). The last SNP misses isolate 5, so it agrees with
+        // both: on its 7 isolates with cluster 0, on 6 of them with cluster 1.
+        let rows = alignment(&["AAAAAACC", "AAAAACC-", "AAAAA-CC"]);
+        let result = cluster_snps(&rows, 1).unwrap();
+        assert_eq!(result.stats.clusters, 2);
+        assert_eq!(
+            entries(&result),
+            vec![(0, 0, 1.0), (1, 1, 1.0), (2, 0, 1.0)]
+        );
+    }
+
+    #[test]
+    fn agreement_on_a_constant_does_not_join_clusters() {
+        let rows = alignment(&["CCAA--", "--AACC"]);
+        let result = cluster_snps(&rows, 1).unwrap();
+        assert_eq!(result.stats.clusters, 2);
+    }
+
+    #[test]
+    fn complete_profiles_come_first_then_fewer_missing_then_informativeness() {
+        // A complete singleton, a 50% split missing 2 isolates and a singleton missing
+        // 1 isolate: the latter comes before the more informative 50% split.
+        let rows = alignment(&["AAAAAC", "--AACC", "-AAAAC"]);
+        let patterns = patterns_of(&rows);
+        assert_eq!(processing_order(&patterns), vec![0, 2, 1]);
+        // Equal missing data: the most informative first.
+        let rows = alignment(&["-AAAAC", "-AACCC"]);
+        assert_eq!(processing_order(&patterns_of(&rows)), vec![1, 0]);
     }
 
     #[test]
@@ -622,6 +707,29 @@ mod tests {
         assert_eq!(result.stats.clusters, 1);
         assert_eq!(sizes(&result), vec![6.0]);
         assert_eq!(result.snps.len(), 6);
+    }
+
+    /// Distinct patterns of an alignment, as `cluster_snps` builds them.
+    fn patterns_of(rows: &[Vec<u8>]) -> Vec<Pattern> {
+        let n = rows.len();
+        let full = all_isolates(n);
+        let mut keyed: HashMap<Bits, usize> = HashMap::new();
+        let mut patterns = Vec::new();
+        for snp in scan_columns(rows, 0, rows[0].len()) {
+            let present = snp.present.unwrap_or_else(|| full.clone());
+            let key: Bits = present.iter().chain(snp.profile.iter()).copied().collect();
+            keyed.entry(key).or_insert_with(|| {
+                patterns.push(Pattern {
+                    missing: (0..n).filter(|&i| !is_set(&present, i)).count(),
+                    present,
+                    profile: snp.profile,
+                    weight: 1,
+                    first_column: snp.column,
+                });
+                patterns.len() - 1
+            });
+        }
+        patterns
     }
 
     fn random_alignment(n: usize, columns: usize, splits: usize, seed: u64) -> Vec<Vec<u8>> {
@@ -653,29 +761,40 @@ mod tests {
         alignment(&refs)
     }
 
-    /// Greedy clustering by comparing each pattern with every representative.
-    fn cluster_patterns_directly(patterns: &[Pattern], order: &[usize]) -> Vec<Vec<u32>> {
-        let mut representatives: Vec<&Pattern> = Vec::new();
-        let mut clusters_of = vec![Vec::new(); patterns.len()];
-        for &p in order {
-            let a = &patterns[p];
-            let mut hits: Vec<u32> = (0..representatives.len() as u32)
-                .filter(|&c| {
-                    let b = representatives[c as usize];
-                    agree(&a.present, &a.profile, &b.present, &b.profile)
-                })
-                .collect();
-            if hits.is_empty() {
-                hits.push(representatives.len() as u32);
-                representatives.push(a);
+    /// The clustering as defined, one pattern and one representative at a time.
+    fn cluster_patterns_directly(patterns: &[Pattern]) -> (usize, Vec<Vec<u32>>) {
+        let mut founders: Vec<usize> = Vec::new();
+        for p in processing_order(patterns) {
+            if !founders
+                .iter()
+                .any(|&f| informative_overlap(&patterns[p], &patterns[f]).is_some())
+            {
+                founders.push(p);
             }
-            clusters_of[p] = hits;
         }
-        clusters_of
+        let clusters_of = patterns
+            .iter()
+            .map(|a| {
+                let found: Vec<(u32, u32)> = founders
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(c, &f)| {
+                        informative_overlap(a, &patterns[f]).map(|s| (c as u32, s))
+                    })
+                    .collect();
+                let best = found.iter().map(|f| f.1).max().unwrap();
+                found
+                    .into_iter()
+                    .filter(|f| f.1 == best)
+                    .map(|f| f.0)
+                    .collect()
+            })
+            .collect();
+        (founders.len(), clusters_of)
     }
 
     #[test]
-    fn representatives_agree_as_in_direct_comparison() {
+    fn clustering_equals_direct_comparison() {
         // Up to 3 words per isolate set, and several blocks of 64 representatives.
         for (n, splits, seed) in [
             (9, 12, 1),
@@ -685,33 +804,15 @@ mod tests {
             (150, 300, 5),
         ] {
             let rows = random_alignment(n, 2000, splits, seed);
-            let full: Bits = bits(n, &(0..n).collect::<Vec<_>>());
-            let mut keyed: HashMap<Bits, usize> = HashMap::new();
-            let mut patterns = Vec::new();
-            let snps = scan_columns(&rows, 0, rows[0].len());
-            for snp in snps {
-                let present = snp.present.unwrap_or_else(|| full.clone());
-                let key: Bits = present.iter().chain(snp.profile.iter()).copied().collect();
-                keyed.entry(key).or_insert_with(|| {
-                    patterns.push(Pattern {
-                        missing: (0..n).filter(|&i| !is_set(&present, i)).count(),
-                        present,
-                        profile: snp.profile,
-                        weight: 1,
-                        first_column: snp.column,
-                    });
-                    patterns.len() - 1
-                });
-            }
-            let order = processing_order(&patterns);
-            let direct = cluster_patterns_directly(&patterns, &order);
+            let patterns = patterns_of(&rows);
+            let direct = cluster_patterns_directly(&patterns);
             // Whole batches, a single batch, and batches of one pattern.
             for batch in [1, 7, 64, BATCH] {
-                let (clusters, clusters_of) = cluster_patterns(&patterns, n, &order, batch);
+                let (clusters, clusters_of) = cluster_patterns(&patterns, n, batch);
                 if splits > 64 {
                     assert!(clusters > 128, "n={n}: {clusters} clusters");
                 }
-                assert_eq!(clusters_of, direct, "n={n} batch={batch}");
+                assert_eq!((clusters, clusters_of), direct, "n={n} batch={batch}");
             }
         }
     }
