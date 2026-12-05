@@ -1,24 +1,38 @@
 //! Step 2 of recombination detection: mask SNPs concentrated along each genome.
 //!
 //! Each isolate is processed independently (one isolate per task). For every SNP
-//! cluster, the SNPs of that cluster for which the isolate has a base are placed at
-//! their variant group's position in the isolate's genome. A SNP split between `n`
-//! clusters (see [`crate::snp_clusters`]) counts `1/n` in each of them. If the
-//! cluster's SNPs, of total weight `K`, were scattered uniformly over a genome of
-//! length `G`, a window of `w` bases would hold `Binomial(K, w / G)` of them; the
-//! binomial upper tail is extended to fractional counts with the regularized
-//! incomplete beta function, `P(X >= x) = I_p(x, K - x + 1)`, which is the usual tail
-//! for whole counts. Windows start at each SNP; a window holding at least two SNPs
-//! whose weights reach the critical weight (upper tail below `alpha`, `-a`, 0.05 by
-//! default, Bonferroni-corrected for the `G / w` windows of a genome) is significant, and its SNPs are replaced by
-//! `N` in that isolate. Flagged SNPs are then removed from `K`, the critical weight is
-//! updated, and the remaining SNPs are scanned again until nothing new is flagged. A
-//! SNP split between clusters is masked if it is flagged in any of them.
+//! cluster, the `K` SNPs of that cluster for which the isolate has a base are placed
+//! at their variant group's position in the isolate's genome, of length `L`, and
+//! sorted by position. One window starts at each of them and covers `[pos, pos + w)`
+//! (`w` set by `-w`): the scan tests `K` windows. Window `i` holds `n_i` SNPs,
+//! counting the one it starts at. That SNP is always in its window, so only the other
+//! `K - 1` SNPs are random: if they were scattered uniformly, each would fall in the
+//! window with probability `p = w / L`, and the p-value of window `i` is
+//! `P(Binomial(K - 1, p) >= n_i - 1)`. A window is significant when `K` times its
+//! p-value is below `alpha` (`-a`, 0.05 by default): a Bonferroni correction over the
+//! `K` windows actually tested. Equivalently, windows holding at least the critical
+//! count `c` are significant, `c` being the smallest count of at least 2 with
+//! `K · P(Binomial(K - 1, p) >= c - 1) < alpha` (none if `K < 2` or no `c <= K`
+//! qualifies). For uniformly scattered SNPs, the chance of flagging anything in a scan
+//! is then at most `alpha`, however much the windows overlap, and whatever `K`.
+//! Significant windows have their SNPs replaced by `N` in that isolate. Flagged SNPs
+//! are then removed, `c` is recomputed with the new `K`, and the remaining SNPs are
+//! scanned again until nothing new is flagged.
+//!
+//! A SNP split between `n` clusters (see [`crate::snp_clusters`]) counts `1/n` in each
+//! of them. Counts then become weights: `K` windows are still tested (one per SNP,
+//! whole or split), but the cluster's total weight `W` replaces `K` in the binomial,
+//! whose upper tail is extended to fractional counts with the regularized incomplete
+//! beta function, `P(X >= x) = I_p(x, (W - 1) - x + 1)`, which is the usual tail for
+//! whole counts; the window weight `x_i` replaces `n_i`. The starting SNP is still
+//! taken out as a whole SNP, which can only raise the p-value of a window starting at
+//! a split SNP. With whole SNPs only (`W = K`), this is exactly the test above. A SNP
+//! split between clusters is masked if it is flagged in any of them.
 //!
 //! Positions are coordinates in the genome's contigs placed end to end. A window never
 //! extends past the end of its contig, since the sequences on either side of a contig
 //! boundary are not adjacent in the genome: windows near a contig end are shortened to
-//! it and tested against the same critical weight. A shortened window can only hold
+//! it and tested against the same critical count. A shortened window can only hold
 //! fewer SNPs than a full one, so this keeps the test conservative.
 //!
 //! The SNPs of an isolate are sorted by position once; the SNPs of a cluster are then
@@ -34,7 +48,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::group_filtering::NO_POSITION;
 
-/// Default family-wise significance level of the scan, per isolate and cluster (`-a`).
+/// Default family-wise significance level of the scan, per isolate and cluster (`-a`),
+/// Bonferroni-corrected over the windows tested (one per SNP).
 pub(crate) const DEFAULT_ALPHA: f64 = 0.05;
 
 /// A window is significant when its weight is at least the critical weight minus this.
@@ -107,41 +122,43 @@ fn place(
     .collect()
 }
 
-/// Smallest count `c` such that P(Binomial(k, p) >= c) < `threshold`, or `None` when
-/// no count up to `k` is significant (or `k < 2`).
+/// Critical count of a scan of `k` SNPs (whole SNPs only): the smallest `c >= 2` such
+/// that `k · P(Binomial(k - 1, p) >= c - 1) < alpha`, or `None` when `k < 2` or no
+/// `c <= k` qualifies. The tail is computed in log space, summed from the largest
+/// count down, so that it does not underflow for large `k`; since the tail only grows
+/// as `c` decreases, the sum stops at the first count that is not significant.
+///
+/// The scan itself uses [`CriticalWeight`], which also handles split SNPs and gives the
+/// same decisions for whole SNPs (see the tests).
 #[cfg(test)]
-fn critical_count(k: u32, p: f64, threshold: f64) -> Option<u32> {
+fn critical_count(k: u32, p: f64, alpha: f64) -> Option<u32> {
     if k < 2 || p >= 1.0 {
         return None;
     }
-    let (kf, q) = (k as f64, 1.0 - p);
-    // Start just above the mean (and at 2 at least), where the tail is still large.
-    let mut c = ((kf * p).floor() as u32 + 1).max(2);
-    if c > k {
-        return None;
-    }
-    // ln P(X = c) = ln C(k, c) + c ln p + (k - c) ln q.
-    let ln_choose: f64 = (1..=c).map(|i| ((k - c + i) as f64 / i as f64).ln()).sum();
-    let mut pmf_c = (ln_choose + c as f64 * p.ln() + (k - c) as f64 * q.ln()).exp();
-    // Upper tail from c: terms decrease geometrically above the mean.
-    let mut tail = 0.0;
-    let mut pmf = pmf_c;
-    for j in c..=k {
-        tail += pmf;
-        if pmf < tail * 1e-16 {
+    let n = k - 1;
+    let (ln_p, ln_q) = (p.ln(), (-p).ln_1p());
+    let ln_limit = alpha.ln() - (k as f64).ln();
+    // ln P(X = j) for X ~ Binomial(n, p), from j = n down: P(X = n) = p^n, then
+    // P(X = j - 1) = P(X = j) · j / (n - j + 1) · q / p.
+    let mut ln_pmf = n as f64 * ln_p;
+    let mut ln_tail = f64::NEG_INFINITY;
+    let mut critical = None;
+    for j in (1..=n).rev() {
+        // ln(e^ln_tail + e^ln_pmf), without leaving log space.
+        let (hi, lo) = if ln_pmf > ln_tail {
+            (ln_pmf, ln_tail)
+        } else {
+            (ln_tail, ln_pmf)
+        };
+        ln_tail = hi + (lo - hi).exp().ln_1p();
+        // ln_tail is now ln P(X >= j), the tail of the count c = j + 1.
+        if ln_tail >= ln_limit {
             break;
         }
-        pmf *= (k - j) as f64 / (j + 1) as f64 * p / q;
+        critical = Some(j + 1);
+        ln_pmf += (j as f64 / (n - j + 1) as f64).ln() + ln_q - ln_p;
     }
-    while tail >= threshold {
-        tail -= pmf_c;
-        pmf_c *= (k - c) as f64 / (c + 1) as f64 * p / q;
-        c += 1;
-        if c > k {
-            return None;
-        }
-    }
-    Some(c)
+    critical
 }
 
 /// ln Γ(x) for x > 0 (Lanczos approximation, g = 7).
@@ -210,37 +227,51 @@ fn beta_inc(a: f64, b: f64, x: f64) -> f64 {
     }
 }
 
-/// Critical weight for SNPs of total weight `k`: the smallest weight `x` such that the
-/// binomial upper tail, extended to real counts as P(X >= x) = I_p(x, k - x + 1), is
-/// below `threshold`. It is found by bisection, to within 1e-10, but the bisection is
-/// only carried as far as needed to compare window weights with it: whatever the
-/// remaining steps, a weight of at least `hi` (minus [`TOLERANCE`]) reaches the
-/// critical weight and a weight below `lo` (minus [`TOLERANCE`]) does not. Windows are
-/// therefore found significant exactly as with the critical weight of the complete
-/// bisection, in a fraction of its steps.
+/// P-value of a window of weight `x` in a scan of SNPs of total weight `k`: the upper
+/// tail of `Binomial(k - 1, p)` at `x - 1` (the SNP the window starts at is always in
+/// it), extended to real counts as P(X >= y) = I_p(y, (k - 1) - y + 1). A window of
+/// weight 1 or less holds nothing beyond its starting SNP: its p-value is 1.
+fn window_p_value(x: f64, k: f64, p: f64) -> f64 {
+    if x <= 1.0 {
+        return 1.0;
+    }
+    beta_inc(x - 1.0, k - x + 1.0, p)
+}
+
+/// Critical weight of a scan of `n` SNPs (hence `n` windows) of total weight `k`: the
+/// smallest weight `x` such that `n` times the p-value of a window of weight `x` (see
+/// [`window_p_value`]) is below `alpha`. With whole SNPs (`k = n`), windows reach it
+/// exactly when they hold at least the critical count (see `critical_count`). It is
+/// found by bisection, to within 1e-10, but the bisection is only carried as far as
+/// needed to compare window weights with it: whatever the remaining steps, a weight of
+/// at least `hi` (minus [`TOLERANCE`]) reaches the critical weight and a weight below
+/// `lo` (minus [`TOLERANCE`]) does not. Windows are therefore found significant exactly
+/// as with the critical weight of the complete bisection, in a fraction of its steps.
 struct CriticalWeight {
     k: f64,
     p: f64,
+    /// `alpha / n`: the Bonferroni-corrected level of each window.
     threshold: f64,
     lo: f64,
     hi: f64,
 }
 
 impl CriticalWeight {
-    /// `None` when even the weight `k` is not significant.
-    fn new(k: f64, p: f64, threshold: f64) -> Option<Self> {
+    /// `None` when even the weight `k` is not significant (or `n < 2`).
+    fn new(k: f64, n: usize, p: f64, alpha: f64) -> Option<Self> {
         let critical = Self {
             k,
             p,
-            threshold,
-            lo: 0.0,
+            threshold: alpha / n as f64,
+            // A window of weight 1 or less is never significant.
+            lo: 1.0,
             hi: k,
         };
-        (k > 0.0 && p < 1.0 && critical.tail(k) < threshold).then_some(critical)
+        (n >= 2 && k > 1.0 && p < 1.0 && critical.tail(k) < critical.threshold).then_some(critical)
     }
 
     fn tail(&self, x: f64) -> f64 {
-        beta_inc(x, self.k - x + 1.0, self.p)
+        window_p_value(x, self.k, self.p)
     }
 
     /// One step of the bisection; false once it has converged (to `hi`).
@@ -271,11 +302,11 @@ impl CriticalWeight {
 }
 
 /// The critical weight of the complete bisection; `None` when even `x = k` is not
-/// significant. For whole `k` and whole counts this gives the same decisions as
+/// significant. With whole SNPs (`k = n`) this gives the same decisions as
 /// `critical_count`.
 #[cfg(test)]
-fn critical_weight(k: f64, p: f64, threshold: f64) -> Option<f64> {
-    let mut critical = CriticalWeight::new(k, p, threshold)?;
+fn critical_weight(k: f64, n: usize, p: f64, alpha: f64) -> Option<f64> {
+    let mut critical = CriticalWeight::new(k, n, p, alpha)?;
     while critical.narrow() {}
     Some(critical.hi)
 }
@@ -296,6 +327,8 @@ struct WindowBound {
     /// Bins holding SNPs: the first `n_filled`, and room for one more.
     filled: Vec<u32>,
     n_filled: usize,
+    /// SNPs added (the number of windows of the scan).
+    n_snps: usize,
 }
 
 impl WindowBound {
@@ -307,6 +340,7 @@ impl WindowBound {
             bins: vec![0.0; n_bins],
             filled: vec![0; n_bins + 1],
             n_filled: 0,
+            n_snps: 0,
         }
     }
 
@@ -321,11 +355,13 @@ impl WindowBound {
         self.filled[self.n_filled] = bin;
         self.n_filled += (self.bins[bin as usize] == 0.0) as usize;
         self.bins[bin as usize] += weight as f64;
+        self.n_snps += 1;
     }
 
-    /// Whether a window of the SNPs added since the last call may be significant (if
-    /// not, none is). The bins are emptied.
-    fn may_be_significant(&mut self, p: f64, threshold: f64) -> bool {
+    /// Whether a window of the SNPs added since the last call may be significant at
+    /// `alpha`, Bonferroni-corrected over their number (if not, none is). The bins are
+    /// emptied.
+    fn may_be_significant(&mut self, p: f64, alpha: f64) -> bool {
         let filled = &self.filled[..self.n_filled];
         let bins = &self.bins;
         let heaviest = filled
@@ -342,9 +378,14 @@ impl WindowBound {
             self.bins[b as usize] = 0.0;
         }
         self.n_filled = 0;
-        // The tail increases with `k`: lowering `k` covers the `f32` weights.
+        let n = std::mem::take(&mut self.n_snps);
+        // Fewer than two SNPs: no window holds two.
+        if n < 2 {
+            return false;
+        }
+        // The p-value increases with `k`: lowering `k` covers the `f32` weights.
         let (x, k) = (raised(heaviest), k * (1.0 - 1e-6));
-        x >= k || beta_inc(x, k - x + 1.0, p) < threshold
+        x >= k || window_p_value(x, k, p) < alpha / n as f64
     }
 }
 
@@ -375,19 +416,22 @@ struct Scratch {
 /// Flag SNPs in significant windows, round after round until no new SNP is flagged.
 /// `snps` are sorted by position; flagged columns are appended to `masked`. A window
 /// is significant when it holds at least two SNPs whose summed weight reaches the
-/// critical weight for the cluster's total weight `K`, kept for each `K` in `known`.
+/// critical weight of the round, which depends on the number of SNPs left (the number
+/// of windows tested) and on their total weight, and is kept for each of these in
+/// `known`.
 fn scan_cluster(
     snps: &mut Vec<Snp>,
     p: f64,
-    threshold: f64,
-    known: &mut HashMap<u64, Option<CriticalWeight>>,
+    alpha: f64,
+    known: &mut HashMap<(u64, usize), Option<CriticalWeight>>,
     scratch: &mut Scratch,
     masked: &mut Vec<u32>,
 ) {
     let Scratch { prefix, flagged } = scratch;
     // Heaviest window left unflagged by the previous round. Removing flagged SNPs only
-    // lowers the weight of the remaining windows: a round flags nothing new unless
-    // this weight reaches the new critical weight.
+    // lowers the weight of the remaining windows (each starts at an unflagged SNP and
+    // loses the flagged SNPs it held): a round flags nothing new unless this weight
+    // reaches the new critical weight.
     let mut unflagged = f64::INFINITY;
     loop {
         prefix.clear();
@@ -395,11 +439,11 @@ fn scan_cluster(
         for snp in snps.iter() {
             prefix.push(prefix[prefix.len() - 1] + snp.weight);
         }
-        let k = prefix[snps.len()];
+        let (k, n) = (prefix[snps.len()], snps.len());
         let weight = |start: usize, end: usize| prefix[end] - prefix[start];
         let critical = known
-            .entry(k.to_bits())
-            .or_insert_with(|| CriticalWeight::new(k, p, threshold));
+            .entry((k.to_bits(), n))
+            .or_insert_with(|| CriticalWeight::new(k, n, p, alpha));
         let Some(critical) = critical else {
             return;
         };
@@ -459,7 +503,6 @@ fn flag_isolate(
     let contig_ends = &layout.contig_ends[isolate];
     let genome = contig_ends.last().copied().unwrap_or(0);
     let p = window as f64 / genome.max(1) as f64;
-    let threshold = alpha / (genome as f64 / window as f64).max(1.0);
     // SNPs with a base and a position, sorted by position then column (as
     // `(position << 32) | SNP`).
     let mut sorted: Vec<u64> = Vec::new();
@@ -501,8 +544,8 @@ fn flag_isolate(
     drop(sorted);
 
     let mut masked = Vec::new();
-    // Critical weight for each total weight K (keyed by its bits).
-    let mut known: HashMap<u64, Option<CriticalWeight>> = HashMap::new();
+    // Critical weight for each total weight (keyed by its bits) and number of SNPs.
+    let mut known: HashMap<(u64, usize), Option<CriticalWeight>> = HashMap::new();
     let mut ranks: Vec<u32> = Vec::new();
     let mut snps: Vec<Snp> = Vec::new();
     let mut scratch = Scratch::default();
@@ -515,7 +558,7 @@ fn flag_isolate(
         }
         // Most clusters have no significant window, which the bound shows without
         // sorting their SNPs.
-        if !bound.may_be_significant(p, threshold) {
+        if !bound.may_be_significant(p, alpha) {
             continue;
         }
         ranks.clear();
@@ -531,14 +574,7 @@ fn flag_isolate(
         ranks.sort_unstable();
         snps.clear();
         snps.extend(ranks.iter().map(|&r| in_genome_order[r as usize]));
-        scan_cluster(
-            &mut snps,
-            p,
-            threshold,
-            &mut known,
-            &mut scratch,
-            &mut masked,
-        );
+        scan_cluster(&mut snps, p, alpha, &mut known, &mut scratch, &mut masked);
     }
     // A SNP split between clusters is masked if flagged in any of them.
     masked.sort_unstable();
@@ -547,8 +583,8 @@ fn flag_isolate(
 }
 
 /// Mask, in each isolate's alignment row, the SNPs found concentrated along its genome.
-/// `alpha` is the significance level per isolate and cluster, before Bonferroni
-/// correction for the windows of a genome. With `keep_original_bases`, the bases
+/// `alpha` is the family-wise significance level of each scan (per isolate and
+/// cluster), Bonferroni-corrected over its windows, one per SNP scanned. With `keep_original_bases`, the bases
 /// replaced by `N` are kept in [`RecombinationStats::original_bases`].
 pub(crate) fn mask_recombinant_snps(
     rows: &mut [Vec<u8>],
@@ -693,12 +729,13 @@ pub(crate) fn remove_columns(rows: &mut [Vec<u8>], columns: &[u32]) {
 mod tests {
     use super::*;
 
-    /// Exact binomial upper tail, for comparison.
-    fn tail(k: u32, p: f64, c: u32) -> f64 {
-        (c..=k)
+    /// Upper tail P(Binomial(n, p) >= c), summed term by term in ordinary space, for
+    /// comparison (for moderate `n`).
+    fn tail(n: u32, p: f64, c: u32) -> f64 {
+        (c..=n)
             .map(|j| {
-                let ln_choose: f64 = (1..=j).map(|i| ((k - j + i) as f64 / i as f64).ln()).sum();
-                (ln_choose + j as f64 * p.ln() + (k - j) as f64 * (1.0 - p).ln()).exp()
+                let ln_choose: f64 = (1..=j).map(|i| ((n - j + i) as f64 / i as f64).ln()).sum();
+                (ln_choose + j as f64 * p.ln() + (n - j) as f64 * (1.0 - p).ln()).exp()
             })
             .sum()
     }
@@ -710,46 +747,107 @@ mod tests {
         contig_ends: &[u32],
         window: u32,
         p: f64,
-        threshold: f64,
+        alpha: f64,
     ) -> (Vec<u32>, usize) {
         let mut snps = place(snps.iter().copied(), contig_ends, window);
         let mut masked = Vec::new();
         let mut known = HashMap::new();
         let mut scratch = Scratch::default();
-        scan_cluster(
-            &mut snps,
-            p,
-            threshold,
-            &mut known,
-            &mut scratch,
-            &mut masked,
-        );
+        scan_cluster(&mut snps, p, alpha, &mut known, &mut scratch, &mut masked);
         masked.sort_unstable();
         (masked, snps.len())
+    }
+
+    #[test]
+    fn critical_counts_of_reference_scans() {
+        // (K, w, L) -> c at alpha = 0.05.
+        assert_eq!(critical_count(150, 5_000.0 / 2.1e6, 0.05), Some(6));
+        assert_eq!(critical_count(900, 2_000.0 / 4.4e6, 0.05), Some(7));
+        assert_eq!(critical_count(3_400, 5_000.0 / 2.1e6, 0.05), Some(24));
+        // The scan's critical weight gives the same decisions with whole SNPs.
+        for (k, p, c) in [
+            (150u32, 5_000.0 / 2.1e6, 6.0),
+            (900, 2_000.0 / 4.4e6, 7.0),
+            (3_400, 5_000.0 / 2.1e6, 24.0),
+        ] {
+            let x = critical_weight(k as f64, k as usize, p, 0.05).unwrap();
+            assert!(x > c - 1.0 && x <= c, "k={k} x={x}");
+        }
     }
 
     #[test]
     fn critical_count_matches_exact_binomial_tail() {
         for &k in &[2u32, 3, 5, 20, 100, 1000, 5000] {
             for &p in &[0.001, 0.009, 0.05, 0.3] {
-                for &threshold in &[0.05, 1e-3, 1e-6] {
-                    match critical_count(k, p, threshold) {
+                for &alpha in &[0.05, 1e-3, 1e-6] {
+                    // Bonferroni-corrected p-value of a window holding c SNPs.
+                    let corrected = |c: u32| k as f64 * tail(k - 1, p, c - 1);
+                    match critical_count(k, p, alpha) {
                         Some(c) => {
-                            assert!(tail(k, p, c) < threshold * (1.0 + 1e-9), "k={k} p={p}");
-                            if c > ((k as f64 * p).floor() as u32 + 1).max(2) {
-                                assert!(
-                                    tail(k, p, c - 1) >= threshold * (1.0 - 1e-9),
-                                    "k={k} p={p}"
-                                );
+                            assert!((2..=k).contains(&c));
+                            assert!(corrected(c) < alpha * (1.0 + 1e-9), "k={k} p={p}");
+                            if c > 2 {
+                                assert!(corrected(c - 1) >= alpha * (1.0 - 1e-9), "k={k} p={p}");
                             }
                         }
-                        None => assert!(k < 2 || tail(k, p, k) >= threshold * (1.0 - 1e-9)),
+                        None => assert!(corrected(k) >= alpha * (1.0 - 1e-9), "k={k} p={p}"),
                     }
                 }
             }
         }
+        assert_eq!(critical_count(0, 0.01, 0.05), None);
         assert_eq!(critical_count(1, 0.01, 0.05), None);
         assert_eq!(critical_count(10, 1.0, 0.05), None);
+        // K = 2: both SNPs in one window has p-value p, corrected 2p.
+        assert_eq!(critical_count(2, 0.02, 0.05), Some(2));
+        assert_eq!(critical_count(2, 0.03, 0.05), None);
+    }
+
+    #[test]
+    fn critical_count_does_not_underflow_for_large_scans() {
+        // Terms near the top of the tail underflow in ordinary space (p^(K-1) here is
+        // about 1e-2_000_000), but not in log space.
+        for &(k, p) in &[(200_000u32, 0.0024), (1_000_000, 0.0005), (100_000, 0.3)] {
+            let c = critical_count(k, p, 0.05).unwrap();
+            let mean = (k - 1) as f64 * p;
+            assert!(c as f64 > mean && (c as f64) < mean + 20.0 * mean.sqrt() + 50.0);
+            assert_eq!(
+                c as f64,
+                critical_weight(k as f64, k as usize, p, 0.05)
+                    .unwrap()
+                    .ceil()
+            );
+        }
+    }
+
+    #[test]
+    fn false_flags_stay_below_alpha() {
+        // Uniformly scattered SNPs on one contig: the share of scans flagging anything
+        // stays at or below alpha whatever K, above or below L / w.
+        let mut state = 7u64;
+        let mut next = move |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let (genome, window) = (2_100_000u32, 5_000u32);
+        let p = window as f64 / genome as f64;
+        // L / w = 420.
+        for (k, trials) in [(150u32, 3_000), (3_400, 600)] {
+            let mut flagged = 0;
+            for _ in 0..trials {
+                let mut snps: Vec<(u32, u32, f64)> = (0..k)
+                    .map(|i| (next(genome as u64) as u32, i, 1.0))
+                    .collect();
+                snps.sort_unstable_by_key(|s| (s.0, s.1));
+                flagged += !scan(&snps, &[genome], window, p, 0.05).0.is_empty() as usize;
+            }
+            let rate = flagged as f64 / trials as f64;
+            // 0.05 plus three standard errors.
+            let limit = 0.05 + 3.0 * (0.05 * 0.95 / trials as f64).sqrt();
+            assert!(rate <= limit, "K={k}: {rate}");
+        }
     }
 
     #[test]
@@ -761,8 +859,7 @@ mod tests {
         snps.extend((0..8).map(|i| (500_000 + i * 600, 100 + i, 1.0)));
         snps.sort_unstable_by_key(|s| (s.0, s.1));
         let p = window as f64 / genome as f64;
-        let threshold = DEFAULT_ALPHA / (genome as f64 / window as f64);
-        let (masked, left) = scan(&snps, &[genome], window, p, threshold);
+        let (masked, left) = scan(&snps, &[genome], window, p, DEFAULT_ALPHA);
         // The 8 concentrated SNPs (and possibly the evenly spaced one at 501 kb).
         assert!((100..108).all(|c| masked.contains(&c)), "{masked:?}");
         assert!(masked.len() <= 9);
@@ -820,8 +917,9 @@ mod tests {
             .collect();
         assert_eq!(stats.original_bases, vec![expected, Vec::new()]);
 
-        // A stricter level: the six SNPs within 5 kb (tail 0.02^6, about 6e-11) are
-        // no longer significant once the level is divided by the 50 windows.
+        // A stricter level: the six SNPs within 5 kb (p-value 0.02^5, about 3e-9, as
+        // the first of them is always in its window; 2e-8 once multiplied by the six
+        // windows tested) are no longer significant.
         let mut strict = vec![vec![b'A'; 26], vec![b'C'; 26]];
         let stats = mask_recombinant_snps(&mut strict, &layout, 20_000, 1e-12, 1, false).unwrap();
         assert_eq!(stats.masked_cells, 0);
@@ -832,10 +930,9 @@ mod tests {
     fn windows_are_shortened_at_contig_boundaries() {
         let (window, genome) = (20_000u32, 1_000_000u32);
         let p = window as f64 / genome as f64;
-        let threshold = DEFAULT_ALPHA / (genome as f64 / window as f64);
         let run = |cluster: &[(u32, u32)], ends: &[u32]| {
             let snps: Vec<(u32, u32, f64)> = cluster.iter().map(|&(p, c)| (p, c, 1.0)).collect();
-            scan(&snps, ends, window, p, threshold).0.len()
+            scan(&snps, ends, window, p, DEFAULT_ALPHA).0.len()
         };
         // K = 4 SNPs: 3 are needed in a window. Two at 498-499 kb, two at 501-502 kb.
         let split: Vec<(u32, u32)> = [498_000, 499_000, 501_000, 502_000]
@@ -843,7 +940,7 @@ mod tests {
             .enumerate()
             .map(|(i, &pos)| (pos, i as u32))
             .collect();
-        assert_eq!(critical_count(4, p, threshold), Some(3));
+        assert_eq!(critical_count(4, p, DEFAULT_ALPHA), Some(3));
         // One contig: all four fall in one window.
         assert_eq!(run(&split, &[genome]), 4);
         // A boundary at 500 kb separates them: the window starting at 498 kb is
@@ -912,17 +1009,13 @@ mod tests {
 
     #[test]
     fn critical_weight_matches_critical_count_for_whole_counts() {
-        for &k in &[2u32, 3, 5, 20, 100, 1000, 5000] {
-            for &p in &[0.0001, 0.001, 0.009, 0.05, 0.3] {
-                for &threshold in &[0.05, 1e-3, 1e-6] {
-                    let whole = critical_weight(k as f64, p, threshold)
+        for &k in &[2u32, 3, 5, 20, 100, 150, 900, 1000, 3400, 5000, 20_000] {
+            for &p in &[0.0001, 0.001, 0.0024, 0.009, 0.05, 0.3] {
+                for &alpha in &[0.05, 1e-3, 1e-6] {
+                    let whole = critical_weight(k as f64, k as usize, p, alpha)
                         .map(|x| (x - 1e-9).ceil().max(2.0) as u32)
                         .filter(|&c| c <= k);
-                    assert_eq!(
-                        whole,
-                        critical_count(k, p, threshold),
-                        "k={k} p={p} t={threshold}"
-                    );
+                    assert_eq!(whole, critical_count(k, p, alpha), "k={k} p={p} a={alpha}");
                 }
             }
         }
@@ -932,11 +1025,19 @@ mod tests {
     fn lazy_bisection_agrees_with_the_complete_bisection() {
         // Windows are significant in the same cases as with the critical weight of the
         // complete bisection, including weights right at it, in any order.
-        for &k in &[2.0, 2.5, 3.0, 7.25, 20.0, 100.0, 1000.5] {
+        for &(k, n) in &[
+            (2.0, 2),
+            (2.5, 3),
+            (3.0, 3),
+            (7.25, 9),
+            (20.0, 20),
+            (100.0, 120),
+            (1000.5, 1001),
+        ] {
             for &p in &[0.0001, 0.001, 0.009, 0.05, 0.3, 1.0] {
-                for &threshold in &[0.05, 1e-3, 1e-6] {
-                    let full = critical_weight(k, p, threshold);
-                    let Some(mut lazy) = CriticalWeight::new(k, p, threshold) else {
+                for &alpha in &[0.05, 1e-3, 1e-6] {
+                    let full = critical_weight(k, n, p, alpha);
+                    let Some(mut lazy) = CriticalWeight::new(k, n, p, alpha) else {
                         assert_eq!(full, None);
                         continue;
                     };
@@ -963,7 +1064,7 @@ mod tests {
 
     /// The scan of one cluster without shortcuts: every window of every round is
     /// compared with the critical weight of the complete bisection.
-    fn scan_directly(snps: &[Snp], p: f64, threshold: f64) -> Vec<u32> {
+    fn scan_directly(snps: &[Snp], p: f64, alpha: f64) -> Vec<u32> {
         let mut snps = snps.to_vec();
         let mut masked = Vec::new();
         loop {
@@ -971,7 +1072,7 @@ mod tests {
             for snp in &snps {
                 prefix.push(prefix[prefix.len() - 1] + snp.weight);
             }
-            let Some(c) = critical_weight(prefix[snps.len()], p, threshold) else {
+            let Some(c) = critical_weight(prefix[snps.len()], snps.len(), p, alpha) else {
                 break;
             };
             let mut flagged = vec![false; snps.len()];
@@ -1012,7 +1113,7 @@ mod tests {
         let p = window as f64 / genome as f64;
         let mut flagged_clusters = 0;
         for trial in 0..3000 {
-            let threshold = [0.05, 1e-3, 1e-6][trial % 3] / (genome as f64 / window as f64);
+            let alpha = [0.05, 1e-3, 1e-6][trial % 3];
             // Scattered SNPs and a few denser stretches, whole or split.
             let mut snps: Vec<(u32, u32, f64)> = Vec::new();
             for i in 0..2 + next(60) as u32 {
@@ -1025,44 +1126,56 @@ mod tests {
             }
             snps.sort_unstable_by_key(|s| (s.0, s.1));
             let placed = place(snps.iter().copied(), &ends, window);
-            let direct = scan_directly(&placed, p, threshold);
-            assert_eq!(
-                scan(&snps, &ends, window, p, threshold).0,
-                direct,
-                "{trial}"
-            );
+            let direct = scan_directly(&placed, p, alpha);
+            assert_eq!(scan(&snps, &ends, window, p, alpha).0, direct, "{trial}");
             flagged_clusters += !direct.is_empty() as usize;
             // The bound rules out only clusters without significant windows.
             let mut bound = WindowBound::new(genome, window);
             for &(pos, _, w) in &snps {
                 bound.add(bound.bin(pos), w as f32);
             }
-            assert!(bound.may_be_significant(p, threshold) || direct.is_empty());
+            assert!(bound.may_be_significant(p, alpha) || direct.is_empty());
         }
         assert!(flagged_clusters > 300, "{flagged_clusters}");
     }
 
     #[test]
     fn split_snps_count_as_fractions() {
-        // 1 Mb genome, 10 kb windows. Two whole SNPs plus two halves close together:
-        // weight 3 in one window.
+        // 1 Mb genome, 10 kb windows. Five SNPs (five windows) of total weight 4: two
+        // halves and three whole SNPs. A window of weight 3 is significant, one of
+        // weight 2 is not.
         let (window, genome) = (10_000u32, 1_000_000u32);
         let p = window as f64 / genome as f64;
-        let threshold = DEFAULT_ALPHA / (genome as f64 / window as f64);
-        let x = critical_weight(3.0, p, threshold).unwrap();
-        assert!(x > 1.0 && x <= 2.0, "{x}");
+        let x = critical_weight(4.0, 5, p, DEFAULT_ALPHA).unwrap();
+        assert!(x > 2.0 && x <= 3.0, "{x}");
+        // A whole SNP, two halves and a whole SNP close together: weight 3.
+        let snps = [
+            (1_000, 0, 1.0),
+            (2_000, 1, 0.5),
+            (3_000, 2, 0.5),
+            (4_000, 3, 1.0),
+            (900_000, 4, 1.0),
+        ];
+        assert_eq!(
+            scan(&snps, &[genome], window, p, DEFAULT_ALPHA).0,
+            vec![0, 1, 2, 3]
+        );
+        // A whole SNP and two halves close together: weight 2 (it would be 3 if the
+        // halves were whole SNPs).
         let snps = [
             (1_000, 0, 1.0),
             (2_000, 1, 0.5),
             (3_000, 2, 0.5),
             (900_000, 3, 1.0),
+            (950_000, 4, 1.0),
         ];
-        assert_eq!(
-            scan(&snps, &[genome], window, p, threshold).0,
-            vec![0, 1, 2]
-        );
+        assert!(scan(&snps, &[genome], window, p, DEFAULT_ALPHA)
+            .0
+            .is_empty());
         // A single SNP is never significant on its own, whatever its weight.
         let lone = [(1_000, 0, 1.0), (900_000, 1, 1.0)];
-        assert!(scan(&lone, &[genome], window, p, threshold).0.is_empty());
+        assert!(scan(&lone, &[genome], window, p, DEFAULT_ALPHA)
+            .0
+            .is_empty());
     }
 }
