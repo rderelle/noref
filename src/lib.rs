@@ -81,9 +81,10 @@
 //!   for a sequence to be masked (`N`; default 4); `0` disables this filter.
 //! - `-w`/`--window`: window size (kb, default 5) used to detect SNPs of recombinant
 //!   origin.
-//! - `-a`/`--alpha`: p-value threshold for recombinant windows, per isolate and SNP
-//!   cluster, before Bonferroni correction for the number of windows (default 0.05);
-//!   lower values mask fewer SNPs.
+//! - `-a`/`--alpha`: family-wise significance level of each window scan (per isolate
+//!   and SNP cluster), Bonferroni-corrected over the windows tested, one per SNP
+//!   scanned (default 0.05): the chance that a scan of uniformly scattered SNPs flags
+//!   anything is at most this level. Lower values mask fewer SNPs.
 //!
 //! # Recombination
 //!
@@ -95,13 +96,17 @@
 //! cluster; profiles with missing data, taken from the most to the least informative,
 //! are split equally between the clusters they agree with, or start a new cluster if
 //! they agree with none. Then, for each isolate, the SNPs of each cluster are placed
-//! along its genome: windows of `-w` kb holding significantly more of a cluster's SNPs
-//! than expected under uniform scattering (binomial test with fractional weights for
-//! split SNPs, at `-a` after correction for the number of windows per genome; windows are
-//! shortened at contig boundaries) are considered recombinant, and their SNPs are
-//! replaced by `N` in that isolate (a position with several SNPs, or a SNP split
-//! between clusters, is masked if any of them is). The scan is repeated with the
-//! remaining SNPs until nothing new is found.
+//! along its genome, and a window of `-w` kb starts at each of them (shortened at
+//! contig boundaries). A window holding significantly more of the cluster's SNPs than
+//! expected under uniform scattering is considered recombinant: with `K` SNPs on a
+//! genome of length `L`, the other `K - 1` SNPs would each fall in it with probability
+//! `w / L`, so its p-value is that of a binomial test on the SNPs it holds besides the
+//! one it starts at (with fractional weights for split SNPs), and it is significant
+//! when `K` times this p-value is below `-a` (a Bonferroni correction over the `K`
+//! windows tested). Recombinant windows have their SNPs replaced by `N` in that
+//! isolate (a position with several SNPs, or a SNP split between clusters, is masked
+//! if any of them is). The scan is repeated with the remaining SNPs, and the threshold
+//! recomputed for their number, until nothing new is found.
 //! Masked columns are then checked again: those with fewer isolates with a base than
 //! required by `-f`, or with a single base left, are removed from the alignment.
 //!
@@ -206,7 +211,7 @@ pub struct Args {
     )]
     pub window: u32,
 
-    /// P-value threshold for recombinant windows, per isolate and SNP cluster, before Bonferroni correction [a=0.05].
+    /// P-value threshold for recombinant windows, per isolate and SNP cluster, Bonferroni-corrected over the windows tested (one per SNP) [a=0.05].
     #[arg(
         short = 'a',
         long = "alpha",
