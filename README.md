@@ -65,7 +65,7 @@ Alternatively, the path of input files can be provided in a headerless tab-delim
 ```bash
 SPN_034	SPN_034.fasta.gz
 SAMEA677448	ncbi/GCA_000123456.1/genomic.fna.gz
-Sau_USA300	S_aureus/USA300.fa
+Spe_USA300	S_pneumoniae/USA300.fa
 ```
 
 ## output
