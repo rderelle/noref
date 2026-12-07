@@ -8,9 +8,10 @@
 </p>
 
 
-noref ('no reference' genome needed) is designed for fast and straightforward within-species phylogenetic analyses (population genomics) in bacteria and haploid eukaryotes. It takes genome assemblies as input (not sequencing reads).
+noref ('no reference' genome needed) is designed for fast and easy within-species phylogenetic analyses (population genomics) in bacteria and haploid eukaryotes. It takes genome assemblies as input (not sequencing reads).
 
-It was developed to perform both steps, SNP calling and detection of recombination tracts, in a reference-free manner (see also the 'distance' command of [Verticall](https://github.com/rrwick/Verticall)). This greatly simplifies phylogenetic workflows: there is no need to choose a suitable reference, and both steps are handled by a single tool.
+It was developed to perform both steps, SNP calling and detection of recombination tracts, in a reference-free manner (see also the 'distance' command of [Verticall](https://github.com/rrwick/Verticall)). This greatly simplifies phylogenetic workflows: there is no need to choose a suitable reference, and both steps are handled by a single tool. 
+However, noref is not designed for detailed analyses of recombination events. More sophisticated tools such as [Gubbins](https://github.com/nickjcroucher/gubbins) or [ClonalFrameML](https://github.com/xavierdidelot/ClonalFrameML) are better suited for this purpose.
 
 > [!NOTE]
 > Please note that this tool is still under development.
@@ -58,7 +59,14 @@ This dataset corresponds to the first large population genomic study of A. fumig
 <p align="center"><img src="images/aspergillus.png" alt="NoRef results from the aspergillus dataset" width="800"></p>
 
 ## input
-Bacterial genome assemblies in a directory with `-i`, or paths of input files provided in a headerless tab-delimited file using the `-I` argument (see [here](https://github.com/rderelle/kamino#input) for more details).
+Input consists of genome assembly files in FASTA format (gzipped or not), with one file per sample. Files can be placed in a single directory, specified with the `-i` argument. Files are then recognised by their extension (.fa, .fas, .fasta, .fna; case-insensitive; gzipped or not) and filenames minus extensions become isolate names in the final alignment. 
+
+Alternatively, the path of input files can be provided in a headerless tab-delimited file using the `-I` argument. This is useful when file names do not encode the sample name or when assemblies are located in multiple directories. The first column of the tab-delimited file should contain the isolate names in the final alignment and the second column the path of genome files.
+```bash
+SPN_034	SPN_034.fasta.gz
+SAMEA677448	ncbi/GCA_000123456.1/genomic.fna.gz
+Sau_USA300	S_aureus/USA300.fa
+```
 
 ## output
 SNP alignments (with some constant positions; not a pseudo-alignment of genomes), midpoint rooted NJ trees with `--nj`, and a recombination gff file for [Phandango](https://github.com/jameshadfield/phandango) with `-p`/`--plot`.
