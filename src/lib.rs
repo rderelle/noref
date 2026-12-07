@@ -500,7 +500,7 @@ fn mask_recombination(
     )?;
     say!(
         log,
-        " . masked cells: {} of {} isolate-SNP cells with data ({:.2}%)",
+        " . masked cells: {} of {} isolate-SNP cells ({:.2}%)",
         r.masked_cells,
         r.cells,
         100.0 * r.masked_cells as f64 / r.cells.max(1) as f64
@@ -551,8 +551,14 @@ fn write_filtered_outputs(
     log: &RunLog,
 ) -> anyhow::Result<()> {
     let names = &alignment.isolate_names;
-    output::write_alignment(&paths.filtered_alignment, names, &alignment.concat)?;
+    let filtered = output::write_alignment(&paths.filtered_alignment, names, &alignment.concat)?;
     output::write_missing(&paths.filtered_missing, names, &alignment.concat)?;
+    say!(
+        log,
+        " . filtered alignment: {} SNPs and {} constant positions",
+        filtered.length - filtered.constant,
+        filtered.constant
+    );
     if !args.nj && plot.is_none() {
         return Ok(());
     }
@@ -591,13 +597,7 @@ fn write_recombination_plot(
         mapped,
         args.window * 1000,
     )?;
-    say!(
-        log,
-        " . recombination plot: {} blocks in {} isolates ({} isolate-SNP cells)",
-        p.blocks,
-        p.isolates,
-        p.snps
-    );
+    say!(log, " . recombination blocks: {}", p.blocks);
     if p.blocks == 0 {
         say!(
             log,
