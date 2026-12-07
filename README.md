@@ -44,18 +44,18 @@ noref -i <input_dir> -t 4 --nj
 noref -i <input_dir> -t 4 --plot 670-6B
 ```
 ## examples
-Genome assemblies were obtained from the AllTheBacteria project. noref v0.3.0 was run with parameters `-p name_isolate --nj -t 4`. Runtimes (seconds) and RAM usage (GB) were measured on a MacBook Pro M4 (using 4 threads).
+All examples were run using noref v0.3.0 (Bioconda binary) with parameters `-p name_isolate --nj -t 4`. Runtimes (seconds) and RAM usage (GB) were measured on a MacBook Pro M4 (using 4 threads).
 
-#### 171 Streptococcus pneumoniae genomes - 2s / 0.2GB
-This dataset corresponds to the PMEN2 group analysed by [Croucher et al 2014](https://link.springer.com/article/10.1186/1741-7007-12-49).
+#### 171 Streptococcus pneumoniae - 2s / 0.2GB
+This dataset corresponds to the PMEN2 group analysed by [Croucher et al 2014](https://link.springer.com/article/10.1186/1741-7007-12-49). Genome assemblies were obtained from the AllTheBacteria project.
 <p align="center"><img src="images/pneumo.png" alt="NoRef results from the pneumo dataset" width="800"></p>
 
-#### 1932 Neisseria gonnorahea genomes - 32s / 1GB
-This dataset corresponds to the Euro-GASP 2020 study published by [Golparian et al 2024](https://www.thelancet.com/journals/lanmic/article/PIIS2666-5247(23)00370-1/fulltext).
+#### 1932 Neisseria gonnorahea - 32s / 1GB
+This dataset corresponds to the Euro-GASP 2020 study published by [Golparian et al 2024](https://www.thelancet.com/journals/lanmic/article/PIIS2666-5247(23)00370-1/fulltext). Genome assemblies were obtained from the AllTheBacteria project.
 <p align="center"><img src="images/neisseria.png" alt="NoRef results from the neisseria dataset" width="800"></p>
 
 #### 307 Aspergillus fumigatus (fungi) - 58s / 3.3GB
-This dataset corresponds to the first large population genomic study of A. fumigatus published by [Lofgren et al 2022](https://journals.plos.org/plosbiology/article?id=10.1371/journal.pbio.3001890).
+This dataset corresponds to the first large population genomic study of A. fumigatus published by [Lofgren et al 2022](https://journals.plos.org/plosbiology/article?id=10.1371/journal.pbio.3001890). Genome assemblies were downloaded the associated Zenodo record.
 <p align="center"><img src="images/aspergillus.png" alt="NoRef results from the aspergillus dataset" width="800"></p>
 
 ## input
