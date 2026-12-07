@@ -8,7 +8,7 @@
 </p>
 
 
-noref ('no reference' genome needed) is designed for within-species phylogenetic analyses (population genomics) from genome assemblies, in a fast and easy way. It ~~is only recommended for bacterial species and~~ only accepts genome assemblies as input (not sequencing reads).
+noref ('no reference' genome needed) is designed for fast and straightforward within-species phylogenetic analyses (population genomics) in bacteria and haploid eukaryotes. It takes genome assemblies as input (not sequencing reads).
 
 It was developed to perform both steps, SNP calling and detection of recombination tracts, in a reference-free manner (see also the 'distance' command of [Verticall](https://github.com/rrwick/Verticall)). This greatly simplifies phylogenetic workflows: there is no need to choose a suitable reference, and both steps are handled by a single tool.
 
@@ -43,22 +43,19 @@ noref -i <input_dir> -t 4 --nj
 noref -i <input_dir> -t 4 --plot 670-6B
 ```
 ## examples
-Genome assemblies were obtained from the AllTheBacteria project. noref was run with default parameters, and the resulting phylogenetic trees were midpoint-rooted. Runtimes (seconds) and RAM usage (GB) were measured on a MacBook Pro M4.
+Genome assemblies were obtained from the AllTheBacteria project. noref v0.3.0 was run with parameters `-p name_isolate --nj -t 4`. Runtimes (seconds) and RAM usage (GB) were measured on a MacBook Pro M4 (using 4 threads).
 
-#### 171 S. pneumoniae genomes (3s/0.7GB)
-This dataset corresponds to the PMEN2 group analysed by [Croucher et al 2014](https://link.springer.com/article/10.1186/1741-7007-12-49). The inferred recombination pattern closely resembles that reported in the original study, including recombination hotspots associated with transposons. Gubbins analyses of the same dataset are also available in the Supplementary Material of [this paper](https://academic.oup.com/mbe/article/42/4/msaf077/8103706)).
+#### 171 Streptococcus pneumoniae genomes - 2s / 0.2GB
+This dataset corresponds to the PMEN2 group analysed by [Croucher et al 2014](https://link.springer.com/article/10.1186/1741-7007-12-49).
+<p align="center"><img src="images/pneumo.png" alt="NoRef results from the pneumo dataset" width="800"></p>
 
-![noref result for the pneumo dataset](images/pneumo.png)
+#### 1932 Neisseria gonnorahea genomes - 32s / 1GB
+This dataset corresponds to the Euro-GASP 2020 study published by [Golparian et al 2024](https://www.thelancet.com/journals/lanmic/article/PIIS2666-5247(23)00370-1/fulltext).
+<p align="center"><img src="images/neisseria.png" alt="NoRef results from the neisseria dataset" width="800"></p>
 
-#### 1932 N. gonnorahea genomes (38s/4.3GB)
-This dataset corresponds to the Euro-GASP 2020 study published by [Golparian et al 2024](https://www.thelancet.com/journals/lanmic/article/PIIS2666-5247(23)00370-1/fulltext). Although I haven't checked the locations of recombination hotspots, the overall recombination pattern is consistent with published Gubbins analyses of N. gonnorahea genomes (see examples [here](https://jameshadfield.github.io/phandango/#/examples) and [here](https://pmc.ncbi.nlm.nih.gov/articles/PMC6998845/))
-
-![noref result for the pneumo dataset](images/neisseria.png)
-
-#### 731 MTBC genomes (31s/4.3GB)
-This dataset ([here](https://github.com/rderelle/barcodes-fastlin/blob/main/out_fastlin_v3.txt) + H37Rv genome) is my negative control, since M. canettii undergoes extensive recombination, whereas M. tuberculosis is largely clonal. The plot shows numerous recombination tracts in M. canettii (top), but only a few in M. tuberculosis. The main one corresponds to 4 SNPs located in a genomic island described by [Beck et al 2007](https://academic.oup.com/mbe/article/24/8/1861/1111692) while others could be false positives (?).
-
-![noref result for the pneumo dataset](images/mtbc.png)
+#### 307 Aspergillus fumigatus (fungi) - 58s / 3.3GB
+This dataset corresponds to the first large population genomic study of A. fumigatus published by [Lofgren et al 2022](https://journals.plos.org/plosbiology/article?id=10.1371/journal.pbio.3001890).
+<p align="center"><img src="images/aspergillus.png" alt="NoRef results from the aspergillus dataset" width="800"></p>
 
 ## input
 Bacterial genome assemblies in a directory with `-i`, or paths of input files provided in a headerless tab-delimited file using the `-I` argument (see [here](https://github.com/rderelle/kamino#input) for more details).
