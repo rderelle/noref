@@ -500,7 +500,7 @@ fn mask_recombination(
     )?;
     say!(
         log,
-        " . masked cells: {} of {} isolate-SNP cells with data ({:.2}%)",
+        " . masked cells: {} of {} isolate-SNP cells ({:.2}%)",
         r.masked_cells,
         r.cells,
         100.0 * r.masked_cells as f64 / r.cells.max(1) as f64
